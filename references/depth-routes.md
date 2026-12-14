@@ -1,59 +1,38 @@
-# 第一步「深度视频」五级自适应路由指南（无本地模型也能用）
+# 动作捕捉 / 深度视频六级自适应路由指南（普通 Windows 核显本也有解）
 
-不同设备（Mac / Windows / Linux 轻量服务器 / 云容器）和不同 Agent 环境算力差异很大。Agent 运行 `python3 <SKILL_DIR>/scripts/magi2_tool.py doctor` 后，按以下 5 级决策树选择最优方案：
+普通 Windows 笔记本通常没有 NVIDIA 独显、也不想折腾 2.5 GB 的 PyTorch 环境。Agent 运行 `doctor` 后，结合用户选择的视频生成模型，按以下 **6 级无缝路由**自动选最省心方案：
 
 ---
 
-## 决策总览
+## 路由总览
 
-| 优先级 | 路由 | 触发条件 | 优缺点与说明 |
+| 优先级 | 路由 | 适用设备 / 条件 | 核心优势 |
 | :--- | :--- | :--- | :--- |
-| **Route A** | 复用已有深度视频 | 用户已提供 `--depth-video`（如即梦 / ComfyUI 导出） | 零额外等待，直接校验预览后进第二步 |
-| **Route B** | **云端深度 API（无本地模型首选）** | 未提供深度视频、机器无本地 GPU/不想下权重，且已配 `FAL_KEY` | 调用 `fal-ai/depth-anything-video`（CVPR 2025 `VDA-Large` + `grayscale`），零本地安装、时序一致性极强 |
-| **Route C** | **本地开源深度提取（免费）** | 机器具备 Apple Silicon MPS 或 NVIDIA CUDA（或短片段 CPU）且有 `uv` | `uv run scripts/depth_local.py` 自动拉起隔离依赖并跑 `Depth-Anything-V2`；免费、纯本地 |
-| **Route D** | **网页工具协同（无 GPU 且无 `FAL_KEY`）** | 既无本地 GPU/uv，又没有配置 `FAL_KEY` | 用**即梦（Dreamina）深度动作捕捉**或 **RunningHub 云端 ComfyUI** 生成黑白深度视频，导出后回到 Route A |
-| **Route E** | **MAGI-2 原视频直出降级（应急）** | 无法走 A–D 且用户急需出片，**必须先告知风险并获确认** | 用 `--direct-video <source_clip.mp4>` 直接传入原视频给 MAGI-2，靠强 Prompt 剥离原角色与背景 |
+| **Route 0** | **原生免深度图模型（一步到位）** | 用户选了 **可灵 `kling-fal`**、**豆包 `seedance`** 或 **即梦网页动作模仿** | **根本不需要生成深度视频**！直接传原参考视频 + 角色图即可迁移运动 |
+| **Route A** | 复用已有深度视频 | 用户已有深度视频（如即梦 / ComfyUI 导出） | 零等待，校验预览后直接进生成 |
+| **Route B** | **云端深度 API（无显卡全自动）** | 配置了 `FAL_KEY` | `depth-cloud` 直调 `fal-ai/depth-anything-video`（`VDA-Large` + `grayscale`），零本地安装 |
+| **Route C** | **本地 GPU/MPS 深度提取（免费）** | Apple Silicon Mac（MPS）或 NVIDIA 独显电脑（CUDA）+ `uv` | `uv run scripts/depth_local.py`，支持 `small`/`base`/`large`，免费且快 |
+| **Route C-Lite** | **普通 Windows 纯 CPU 轻量 ONNX（免费免独显）** | **无独显普通 Windows/Mac/Linux 笔记本** + `uv` | `uv run scripts/depth_onnx.py`，仅需 ~15MB `onnxruntime` + ~25MB `int8` 模型，**免装 PyTorch/CUDA**，5 秒短片纯 CPU 约 15–40 秒本地出片！ |
+| **Route D** | **网页工具导出深度图（免装任何依赖）** | 既没独显、也没装 `uv`、也没 `FAL_KEY` | 用国内**即梦（Dreamina）深度动作捕捉**或 **RunningHub 云端 ComfyUI** 免费导出黑白深度视频发给 Agent |
+| **Route E** | **MAGI-2 原视频直出降级（应急）** | 用 MAGI-2 但彻底无法获取深度图（**须先告知串色风险并获确认**） | `--direct-video` 直接传原视频，先花 ¥2.50 试跑 5 秒检验是否串色 |
 
 ---
 
-## 各路由操作细节
+## 普通 Windows 电脑实操速查
 
-### Route B：云端深度视频（`fal-ai/depth-anything-video`）
-适合任何无 GPU 的轻量笔记本、云端 Sandbox、Docker 容器或不想下载数百 MB 模型的机器：
-1. 在 `~/.config/video-motion-replicate/.env` 或环境变量中配置 `FAL_KEY=你的fal密钥`。
-2. 执行（支持本地视频自动上传至 fal 存储或直接传公网 URL）：
-   ```bash
-   python3 <SKILL_DIR>/scripts/magi2_tool.py depth-cloud \
-     -i source_clip.mp4 \
-     -o depth.mp4 \
-     --model VDA-Large \
-     --colormap grayscale
-   ```
-3. 国内访问若超时，或不想开通海外账户，切到 **Route C（有算力）** 或 **Route D（即梦 / RunningHub）**。
+### 1. 零显卡免费本地跑深度视频（Route C-Lite：`depth_onnx.py`）
+只需装一次 `uv`（PowerShell 运行 `winget install astral-sh.uv` 后重开终端），无需显卡驱动、无需 PyTorch：
 
-### Route C：本地自动提取（`scripts/depth_local.py`）
-适合 Apple Silicon Mac（MPS）、NVIDIA 显卡电脑（CUDA），或仅需处理 5 秒短片段的 CPU 机器：
-```bash
-# 国内网络建议设置镜像（脚本会自动关闭不兼容的 hf-xet）
-export HF_ENDPOINT=https://hf-mirror.com
+```powershell
+# 国内推荐先设镜像（脚本会自动禁用不兼容的 hf-xet）
+$env:HF_ENDPOINT="https://hf-mirror.com"
 
-uv run <SKILL_DIR>/scripts/depth_local.py \
-  -i source_clip.mp4 \
-  -o depth.mp4 \
-  --model-size small
+# 普通 CPU 笔记本直接跑 5 秒测试片（int8 仅 ~25MB，速度最快；老旧 CPU 可加 --target-fps 15）
+uv run scripts/depth_onnx.py -i clip5s.mp4 -o depth.mp4 --precision int8
 ```
-- 档位建议：`small`（99MB，最快，宠物/大轮廓足够）；`base`（390MB，平衡）；`large`（1.3GB，真人手部与多人遮挡最锐利）。
-- 若已下载缓存权重，可加 `HF_HUB_OFFLINE=1` 全离线运行。
+- 如果 CPU 性能较弱，加 `--target-fps 15 --long-edge 392` 可再提速 2–3 倍，5 秒片段十几秒就能出完。
+- 如追求更细腻的边缘轮廓，可切 `--precision fp32`（约 99 MB）。
 
-### Route D：国内网页端工具协同（零本地模型、免海外 Key）
-1. **即梦（Dreamina）深度动作捕捉**：上传原参考视频（或裁好的测试段），导出黑白深度视频后交给 Agent，直接走 Route A。
-2. **RunningHub 云端 ComfyUI**：选用带 `Depth Anything V2 / Video Depth Anything` 节点的云端工作流，输出黑白深度 MP4 后交给 Agent。
-3. 如果当前 Agent 带有内置浏览器能力且用户同意，可在用户完成登录后协助上传与下载。
-
-### Route E：零深度图直出降级（`--direct-video`）
-当设备既无本地算力也无深度工具时，MAGI-2 的 `reference_video` 原生也能直接接收彩色原视频：
-- **必须先向用户说明风险**：原视频中旧人物的发色/纹路/服装或背景元素有可能轻微“串色”到新成品里。
-- **使用准则**：
-  1. 先用 **5 秒测试片段**验证是否发生串色（仅 ¥2.50）；
-  2. Prompt 首句明确写“**仅严格复刻参考视频的动作轨迹、运镜、景别与切镜节奏，彻底忽略并完全替换参考视频中的原有主体外貌、服饰/毛色与文字水印**，全部替换为参考图中的【目标角色】”；
-  3. 仅在原视频与新角色**体型类别接近**（如猫换猫、人换人）且背景简单时效果最稳；跨物种或复杂背景仍强烈建议走 Route A–D。
+### 2. 连 `uv` 也不想装？直接选这两条零安装路线
+- **路线 1（最推荐）**：视频生成模型直接选 **可灵 Motion Control（`--provider kling-fal`）**、**豆包 Seedance（`--provider seedance`）** 或 **即梦网页版动作模仿**——原生免深度图，跳过深度提取步骤。
+- **路线 2（配 MAGI-2）**：用网页版**即梦「深度动作捕捉」**上传裁好的 5 秒片段，下载黑白深度视频交回给 Agent，直接走 MAGI-2 生成。

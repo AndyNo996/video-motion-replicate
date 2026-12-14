@@ -164,6 +164,57 @@ class TestMagi2Tool(unittest.TestCase):
             )
             self.assertEqual(rc_direct, 0)
 
+            # Multi-provider dry runs: seedance & kling-fal
+            for provider in ("seedance", "kling-fal"):
+                rc_p = magi2_tool.main(
+                    [
+                        "generate",
+                        "--provider",
+                        provider,
+                        "--direct-video",
+                        str(vid),
+                        "--character",
+                        str(sheet),
+                        "--prompt",
+                        f"test {provider}",
+                        "--duration",
+                        "5",
+                        "--dry-run",
+                        "-o",
+                        str(root / f"{provider}.mp4"),
+                    ]
+                )
+                self.assertEqual(rc_p, 0)
+
+    def test_setup_and_multi_provider_doctor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / "user.env"
+            rc = magi2_tool.main(
+                [
+                    "--env-file",
+                    str(env_path),
+                    "setup",
+                    "--default-provider",
+                    "seedance",
+                    "--ark-key",
+                    "ark_secret_12345678",
+                    "--fal-key",
+                    "fal_secret_abcdefgh",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(env_path.exists())
+
+            doc_out = Path(td) / "doctor.json"
+            with mock.patch.dict(os.environ, {"MAGI2_API_KEY": "", "ARK_API_KEY": "", "FAL_KEY": ""}, clear=False):
+                rc_doc = magi2_tool.main(["--env-file", str(env_path), "doctor", "-o", str(doc_out)])
+            self.assertEqual(rc_doc, 0)
+            data = json.loads(doc_out.read_text(encoding="utf-8"))
+            self.assertEqual(data["default_provider"], "seedance")
+            self.assertTrue(data["providers"]["seedance"]["configured"])
+            self.assertTrue(data["providers"]["kling-fal"]["configured"])
+            self.assertIn("Route B", data["recommended_depth_route"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """Universal, zero-dependency (Python 3 stdlib + ffmpeg) CLI for video motion replication.
 
-Works on any OS (macOS / Linux / Windows) and any AI agent runtime without requiring
+Works on Windows, macOS, and Linux across any AI agent runtime without requiring
 third-party Python packages, local GPUs, or hardcoded project directories.
 
+Supported video generation providers (--provider):
+  magi2       MAGI-2 China Native / custom-ref / aggregator (default)
+  seedance    Volcengine Ark ByteDance Seedance 2.5 / 2.0 (native multimodal video ref)
+  kling-fal   Kling v3 Pro / v2.6 Motion Control via fal.ai (native no-depth motion transfer)
+
 Subcommands:
-  doctor       Inspect local capabilities (ffmpeg, GPU, uv, MAGI2_API_KEY, FAL_KEY)
-               and recommend the best Step-1 depth route (Cloud / Local / Web / Direct).
-  probe        Inspect video metadata and optional character/scene orientation alignment.
+  doctor       Detect OS, ffmpeg, GPU/uv, configured provider keys, missing-tool install
+               commands, and recommended depth & generation routes.
+  setup        Cross-platform helper to save API keys into ~/.config/video-motion-replicate/.env
+               (Windows: %USERPROFILE%\\.config\\video-motion-replicate\\.env) safely.
+  probe        Inspect video metadata, character alignment, >30s segments & cost estimate.
   trim         Frame-accurate video trimming via ffmpeg.
   segments     Compute balanced 4-30s segments for videos longer than 30s.
   concat       Concatenate multiple generated video segments cleanly via ffmpeg.
@@ -15,8 +22,8 @@ Subcommands:
   frames       Build a synchronized multi-row frame contact sheet using pure ffmpeg.
   depth-cloud  Extract a grayscale depth video in the cloud via fal-ai/depth-anything-video
                (zero local GPU / zero local model weights required).
-  generate     Call MAGI-2 API (sandai-native / custom-ref / aggregator) with cross-process
-               rate limiting, 429 retry/backoff, cost guard, dry-run, and direct-video mode.
+  generate     Call the selected video generation provider (magi2 / seedance / kling-fal)
+               with cross-process rate limiting, 429 retry/backoff, cost guard, and dry-run.
 """
 
 from __future__ import annotations
@@ -37,7 +44,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +66,11 @@ SUPPORTED_ASPECT_RATIOS: dict[str, float] = {
 DEFAULT_RATE_LOCK = Path(tempfile.gettempdir()) / "video_motion_replicate_rate.lock"
 DEFAULT_USER_ENV = Path.home() / ".config" / "video-motion-replicate" / ".env"
 
+KLING_FAL_ENDPOINTS = {
+    "v3-pro": "https://queue.fal.run/fal-ai/kling-video/v3/pro/motion-control",
+    "v2.6-std": "https://queue.fal.run/fal-ai/kling-video/v2.6/standard/motion-control",
+}
+
 
 class RateLimitError(RuntimeError):
     """Raised when an API endpoint returns HTTP 429 and retries are exhausted."""
@@ -66,6 +78,8 @@ class RateLimitError(RuntimeError):
 
 @dataclass
 class Config:
+    default_provider: str = ""
+    # MAGI-2
     api_mode: str = "sandai-native"
     api_base_url: str = "https://api.sandai.cn"
     generate_endpoint: str | None = None
@@ -74,18 +88,38 @@ class Config:
     api_key: str = ""
     model: str = "magi-2"
     price_per_sec: float = 0.5
+    # Volcengine Ark / Seedance
+    ark_api_key: str = ""
+    ark_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
+    seedance_model: str = "doubao-seedance-2-5-260628"
+    # Fal.ai (Cloud Depth + Kling Motion Control)
     fal_key: str = ""
+    kling_variant: str = "v3-pro"
+    # Mirror
     hf_endpoint: str | None = None
     loaded_env_files: list[str] | None = None
 
     def has_magi2_key(self) -> bool:
-        return bool(self.api_key) and self.api_key != "your_magi2_api_key_here"
+        return bool(self.api_key) and not self.api_key.startswith("your_")
+
+    def has_ark_key(self) -> bool:
+        return bool(self.ark_api_key) and not self.ark_api_key.startswith("your_")
 
     def has_fal_key(self) -> bool:
-        return bool(self.fal_key) and self.fal_key != "your_fal_key_here"
+        return bool(self.fal_key) and not self.fal_key.startswith("your_")
+
+    def configured_providers(self) -> list[str]:
+        out: list[str] = []
+        if self.has_magi2_key():
+            out.append("magi2")
+        if self.has_ark_key():
+            out.append("seedance")
+        if self.has_fal_key():
+            out.append("kling-fal")
+        return out
 
     def mask(self, value: str) -> str:
-        if not value:
+        if not value or value.startswith("your_"):
             return "(unset)"
         if len(value) <= 8:
             return "***"
@@ -130,7 +164,6 @@ def load_config(explicit_env_file: Path | None = None) -> Config:
 
     merged: dict[str, str] = {}
     loaded: list[str] = []
-    # Load lowest priority first so higher priority files override lower ones
     seen: set[Path] = set()
     for p in reversed(candidates):
         resolved = p.expanduser().resolve()
@@ -140,7 +173,6 @@ def load_config(explicit_env_file: Path | None = None) -> Config:
         merged.update(_parse_dotenv_file(resolved))
         loaded.append(str(resolved))
 
-    # Process environment variables always take precedence
     def _get(name: str, default: str = "") -> str:
         env_val = os.getenv(name)
         if env_val is not None and env_val.strip() != "":
@@ -152,6 +184,7 @@ def load_config(explicit_env_file: Path | None = None) -> Config:
         raise ValueError(f"Unsupported MAGI2_API_MODE={api_mode!r}")
 
     return Config(
+        default_provider=_get("DEFAULT_VIDEO_PROVIDER", "").lower(),
         api_mode=api_mode,
         api_base_url=_get("MAGI2_API_BASE_URL", "https://api.sandai.cn").rstrip("/"),
         generate_endpoint=_get("MAGI2_GENERATE_ENDPOINT") or None,
@@ -160,7 +193,11 @@ def load_config(explicit_env_file: Path | None = None) -> Config:
         api_key=_get("MAGI2_API_KEY"),
         model=_get("MAGI2_MODEL", "magi-2") or "magi-2",
         price_per_sec=float(_get("MAGI2_PRICE_PER_SEC", "0.5")),
+        ark_api_key=_get("ARK_API_KEY") or _get("VOLCENGINE_ARK_API_KEY"),
+        ark_base_url=_get("ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3").rstrip("/"),
+        seedance_model=_get("SEEDANCE_MODEL", "doubao-seedance-2-5-260628") or "doubao-seedance-2-5-260628",
         fal_key=_get("FAL_KEY") or _get("FAL_API_KEY"),
+        kling_variant=_get("KLING_FAL_VARIANT", "v3-pro") or "v3-pro",
         hf_endpoint=_get("HF_ENDPOINT") or None,
         loaded_env_files=loaded,
     )
@@ -279,6 +316,14 @@ def _download_file(url: str, dest: Path, timeout: float = 300.0) -> Path:
     return dest
 
 
+def _file_to_data_uri(path: Path) -> str:
+    mime, _ = mimetypes.guess_type(str(path))
+    if not mime:
+        mime = "video/mp4" if path.suffix.lower() in (".mp4", ".mov", ".webm") else "image/png"
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
 def _extract_first(data: dict[str, Any], candidates: list[tuple[str, ...]]) -> Any:
     for path in candidates:
         cur: Any = data
@@ -301,10 +346,12 @@ def _extract_video_url(data: dict[str, Any]) -> str | None:
             ("output", "videoUrl"),
             ("output", "video_url"),
             ("output", "url"),
+            ("content", "video_url"),
             ("video", "url"),
             ("videoUrl",),
             ("video_url",),
             ("data", "output", "videoUrl"),
+            ("data", "content", "video_url"),
             ("data", "video_url"),
             ("data", "url"),
             ("result", "video_url"),
@@ -438,20 +485,42 @@ def _detect_local_accelerator() -> dict[str, Any]:
     }
 
 
+def _os_install_hints(sys_name: str, has_ffmpeg: bool, has_uv: bool) -> list[str]:
+    hints: list[str] = []
+    if not has_ffmpeg:
+        if sys_name == "Windows":
+            hints.append("安装 ffmpeg（PowerShell 运行后重开终端）：winget install Gyan.FFmpeg")
+        elif sys_name == "Darwin":
+            hints.append("安装 ffmpeg：brew install ffmpeg")
+        else:
+            hints.append("安装 ffmpeg：sudo apt-get update && sudo apt-get install -y ffmpeg")
+    if not has_uv:
+        if sys_name == "Windows":
+            hints.append("（可选，用于本地轻量 CPU/GPU 深度提取）安装 uv：winget install astral-sh.uv")
+        else:
+            hints.append("（可选，用于本地轻量 CPU/GPU 深度提取）安装 uv：curl -LsSf https://astral.sh/uv/install.sh | sh")
+    return hints
+
+
 def _recommend_depth_route(cfg: Config, hw: dict[str, Any]) -> tuple[str, str]:
     if cfg.has_fal_key():
         return (
-            "Route B: depth-cloud (fal-ai/depth-anything-video)",
-            "FAL_KEY 已配置，零本地模型/零 GPU 即可云端生成高质量时序一致黑白深度视频。",
+            "Route B: depth-cloud (fal-ai/depth-anything-video) 或直选原生免深度图的 kling-fal",
+            "已配置 FAL_KEY，无需本地显卡或本地模型即可云端提取时序一致深度视频，或直接走可灵 Motion Control。",
         )
     if (hw["apple_silicon"] or hw["nvidia_gpu"]) and hw["has_uv"]:
         return (
             "Route C: local depth_local.py via uv run",
             "本机具备 GPU/MPS 加速与 uv，可免费本地运行 Depth-Anything-V2 生成深度视频。",
         )
+    if hw["has_uv"]:
+        return (
+            "Route C-Lite: local CPU depth_onnx.py via uv run（无独显普通 Windows/Mac/Linux 可直接本地运行）",
+            "本机无独立 GPU，但已安装 uv，可用轻量 ONNX Runtime (~15MB) + int8 深度模型在纯 CPU 上免费生成 5s 深度视频；或选免深度图的网页/Seedance/可灵方案。",
+        )
     return (
-        "Route D (即梦/RunningHub 导出深度图) 或配置 FAL_KEY 走 Route B，或经用户确认后走 Route E (--direct-video)",
-        "未检测到本地 GPU/uv 且未配置 FAL_KEY；建议配 FAL_KEY 走云端深度 API，或用即梦/RunningHub 导出深度视频后传入 --depth-video。",
+        "Route D（即梦/RunningHub 网页导深度图）或安装 uv 走 Route C-Lite 纯 CPU ONNX，或选原生免深度图模型（kling-fal / seedance / 网页版 / --direct-video）",
+        "未检测到本地 GPU、uv 或 FAL_KEY；普通 Windows 电脑可直接用即梦网页版免费出深度图/动作模仿，或装 uv 后用 depth_onnx.py 纯 CPU 提取。",
     )
 
 
@@ -474,6 +543,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
     route, reason = _recommend_depth_route(cfg, hw)
+    configured = cfg.configured_providers()
+    hints = _os_install_hints(hw["os"], bool(ffmpeg and ffprobe), hw["has_uv"])
+
+    if not configured:
+        hints.append(
+            "尚未配置任何视频生成 API Key。请询问用户想用哪家模型（MAGI-2 / 火山豆包 Seedance / 可灵 Kling via Fal / 零API网页协作），"
+            "用户发来 Key 后可执行 setup 子命令自动安全保存到本地配置。"
+        )
 
     report = {
         "python": sys.version.split()[0],
@@ -482,13 +559,42 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "ffprobe": ffprobe or None,
         "env_files_loaded": cfg.loaded_env_files,
         "default_user_env": str(DEFAULT_USER_ENV),
-        "magi2": {
-            "api_mode": cfg.api_mode,
-            "api_base_url": cfg.api_base_url,
-            "model": cfg.model,
-            "price_per_sec": cfg.price_per_sec,
-            "api_key_configured": cfg.has_magi2_key(),
-            "api_key_masked": cfg.mask(cfg.api_key),
+        "default_provider": cfg.default_provider or None,
+        "configured_providers": configured,
+        "should_ask_user_for_provider": len(configured) != 1 or not cfg.default_provider,
+        "providers": {
+            "magi2": {
+                "name": "MAGI-2 中国版官方 / 自定义网关",
+                "configured": cfg.has_magi2_key(),
+                "api_mode": cfg.api_mode,
+                "api_base_url": cfg.api_base_url,
+                "model": cfg.model,
+                "key_masked": cfg.mask(cfg.api_key),
+                "depth_video_required": "recommended (supports --direct-video fallback)",
+                "signup_url": "https://www.sandai.cn",
+            },
+            "seedance": {
+                "name": "火山引擎方舟 · 豆包 Seedance 2.5 / 2.0",
+                "configured": cfg.has_ark_key(),
+                "ark_base_url": cfg.ark_base_url,
+                "model": cfg.seedance_model,
+                "key_masked": cfg.mask(cfg.ark_api_key),
+                "depth_video_required": "optional (accepts original video or depth video)",
+                "signup_url": "https://console.volcengine.com/ark",
+            },
+            "kling-fal": {
+                "name": "可灵 Kling v3 Pro / v2.6 Motion Control (via fal.ai)",
+                "configured": cfg.has_fal_key(),
+                "variant": cfg.kling_variant,
+                "key_masked": cfg.mask(cfg.fal_key),
+                "depth_video_required": "no (native motion transfer directly from original video)",
+                "signup_url": "https://fal.ai/dashboard/keys",
+            },
+            "web-manual": {
+                "name": "零 API 网页端协作（即梦 / 可灵 / MAGI 官网）",
+                "configured": True,
+                "depth_video_required": "optional (即梦动作模仿原生免深度图)",
+            },
         },
         "cloud_depth": {
             "provider": "fal-ai/depth-anything-video",
@@ -498,9 +604,62 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "hf_endpoint": cfg.hf_endpoint,
         "recommended_depth_route": route,
         "recommended_depth_reason": reason,
+        "install_and_setup_hints": hints,
     }
     _write_json_or_print(report, args.output)
     return 0 if (ffmpeg and ffprobe) else 1
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    """Safely save API keys & defaults into cross-platform user config (~/.config/video-motion-replicate/.env)."""
+    target = Path(args.env_file).expanduser() if args.env_file else DEFAULT_USER_ENV
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing = _parse_dotenv_file(target)
+
+    updates: dict[str, str] = {}
+    if args.default_provider:
+        updates["DEFAULT_VIDEO_PROVIDER"] = args.default_provider
+    if args.magi2_key:
+        updates["MAGI2_API_KEY"] = args.magi2_key.strip()
+    if args.magi2_mode:
+        updates["MAGI2_API_MODE"] = args.magi2_mode.strip()
+    if args.magi2_base_url:
+        updates["MAGI2_API_BASE_URL"] = args.magi2_base_url.strip().rstrip("/")
+    if args.magi2_model:
+        updates["MAGI2_MODEL"] = args.magi2_model.strip()
+    if args.ark_key:
+        updates["ARK_API_KEY"] = args.ark_key.strip()
+    if args.seedance_model:
+        updates["SEEDANCE_MODEL"] = args.seedance_model.strip()
+    if args.fal_key:
+        updates["FAL_KEY"] = args.fal_key.strip()
+    if args.hf_endpoint:
+        updates["HF_ENDPOINT"] = args.hf_endpoint.strip()
+
+    if not updates:
+        print("Error: provide at least one setting (e.g. --magi2-key, --ark-key, --fal-key, --default-provider).", file=sys.stderr)
+        return 1
+
+    existing.setdefault("MAGI2_API_MODE", "sandai-native")
+    existing.setdefault("MAGI2_API_BASE_URL", "https://api.sandai.cn")
+    existing.setdefault("MAGI2_MODEL", "magi-2")
+    existing.setdefault("MAGI2_PRICE_PER_SEC", "0.5")
+    existing.update(updates)
+
+    lines = [
+        "# Auto-managed by video-motion-replicate setup (do NOT commit to Git)",
+        *[f"{k}={v}" for k, v in sorted(existing.items())],
+        "",
+    ]
+    target.write_text("\n".join(lines), encoding="utf-8")
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+
+    print(f"Success! Updated configuration at: {target}")
+    print("Updated keys:", ", ".join(sorted(updates.keys())))
+    return 0
 
 
 def cmd_probe(args: argparse.Namespace) -> int:
@@ -532,7 +691,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
         "video": vinfo,
         "character": char_info,
         "segments": segs,
-        "estimated_full_cost_rmb": round(total_sec * 0.5, 2),
+        "estimated_magi2_full_cost_rmb": round(total_sec * 0.5, 2),
         "warnings": warnings,
     }
     _write_json_or_print(result, args.output)
@@ -677,7 +836,6 @@ def cmd_frames(args: argparse.Namespace) -> int:
             dur = max(info["duration"], 0.1)
             fps_sample = max(cols / dur, 0.1)
             row_path = Path(td) / f"row_{idx}.png"
-            # Sample uniformly, scale to uniform width keeping aspect ratio, pad even dims, tile horizontally
             vf = (
                 f"fps={fps_sample:.6f},"
                 f"scale={tile_w}:-2,"
@@ -693,21 +851,14 @@ def cmd_frames(args: argparse.Namespace) -> int:
         if len(row_imgs) == 1:
             shutil.copy2(row_imgs[0], out)
         else:
-            # Normalize widths and stack rows vertically
             cmd = ["ffmpeg", "-y"]
             for r in row_imgs:
                 cmd.extend(["-i", str(r)])
-            # Scale subsequent rows to match first row's width using scale2ref or direct vstack
-            filters = []
-            for i in range(1, len(row_imgs)):
-                filters.append(f"[{i}:v][0:v]scale2ref=w=iw:h=ow/mdar[s{i}][ref{i}]")
-            if filters:
-                # Simpler reliable approach: scale every row to identical total width = cols * (tile_w + 8) + 8
-                target_w = cols * tile_w + (cols + 1) * 8
-                scale_chain = ";".join(f"[{i}:v]scale={target_w}:-2[r{i}]" for i in range(len(row_imgs)))
-                stack_in = "".join(f"[r{i}]" for i in range(len(row_imgs)))
-                fc = f"{scale_chain};{stack_in}vstack=inputs={len(row_imgs)}[out]"
-                cmd.extend(["-filter_complex", fc, "-map", "[out]", str(out)])
+            target_w = cols * tile_w + (cols + 1) * 8
+            scale_chain = ";".join(f"[{i}:v]scale={target_w}:-2[r{i}]" for i in range(len(row_imgs)))
+            stack_in = "".join(f"[r{i}]" for i in range(len(row_imgs)))
+            fc = f"{scale_chain};{stack_in}vstack=inputs={len(row_imgs)}[out]"
+            cmd.extend(["-filter_complex", fc, "-map", "[out]", str(out)])
             res = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if res.returncode != 0:
                 print(f"Error stacking contact sheet rows: {res.stderr[-600:]}", file=sys.stderr)
@@ -718,9 +869,9 @@ def cmd_frames(args: argparse.Namespace) -> int:
 
 
 def _fal_upload_or_uri(file_path: Path, fal_key: str, min_interval: float = 1.0) -> str:
-    """Upload local video to fal storage CDN, falling back to base64 data URI for small files."""
+    """Upload local media to fal storage CDN, falling back to base64 data URI for small files."""
     mime, _ = mimetypes.guess_type(str(file_path))
-    mime = mime or "video/mp4"
+    mime = mime or ("video/mp4" if file_path.suffix.lower() in (".mp4", ".mov", ".webm") else "image/png")
     init_body = json.dumps({"file_name": file_path.name, "content_type": mime}).encode("utf-8")
     code, _, body = _http_request(
         "POST",
@@ -754,8 +905,69 @@ def _fal_upload_or_uri(file_path: Path, fal_key: str, min_interval: float = 1.0)
         raise RuntimeError(
             f"fal storage upload failed (HTTP {code}) and file {file_path.name} exceeds 20MB for base64 fallback."
         )
-    b64 = base64.b64encode(file_path.read_bytes()).decode("ascii")
-    return f"data:{mime};base64,{b64}"
+    return _file_to_data_uri(file_path)
+
+
+def _submit_and_poll_fal(
+    endpoint: str,
+    payload: dict[str, Any],
+    fal_key: str,
+    out: Path,
+    poll_interval: float,
+    max_wait: float,
+    audit_dir: Path | None = None,
+) -> int:
+    headers = {"Authorization": f"Key {fal_key}", "Content-Type": "application/json"}
+    code, _, body = _http_request("POST", endpoint, headers=headers, data=json.dumps(payload).encode("utf-8"))
+    if code >= 400:
+        print(f"Error submitting fal task (HTTP {code}, url={endpoint}): {body.decode('utf-8', errors='replace')[:1000]}", file=sys.stderr)
+        return 1
+
+    submit_data = json.loads(body.decode("utf-8"))
+    if audit_dir:
+        audit_dir.mkdir(parents=True, exist_ok=True)
+        (audit_dir / f"fal_submit_{out.stem}.json").write_text(json.dumps(submit_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    direct_url = _extract_video_url(submit_data)
+    if direct_url:
+        _download_file(direct_url, out)
+        print(f"Success! Video written to: {out}")
+        return 0
+
+    req_id = submit_data.get("request_id")
+    status_url = submit_data.get("status_url") or f"{endpoint}/requests/{req_id}/status"
+    response_url = submit_data.get("response_url") or f"{endpoint}/requests/{req_id}"
+    deadline = time.monotonic() + float(max_wait)
+
+    while time.monotonic() < deadline:
+        time.sleep(float(poll_interval))
+        s_code, _, s_body = _http_request("GET", status_url, headers={"Authorization": f"Key {fal_key}"})
+        if s_code >= 400:
+            print(f"Error polling fal status (HTTP {s_code}): {s_body.decode('utf-8', errors='replace')[:600]}", file=sys.stderr)
+            return 1
+        s_data = json.loads(s_body.decode("utf-8"))
+        status = str(s_data.get("status", "")).upper()
+        if status == "COMPLETED":
+            r_code, _, r_body = _http_request("GET", response_url, headers={"Authorization": f"Key {fal_key}"})
+            if r_code >= 400:
+                print(f"Error fetching fal result (HTTP {r_code}): {r_body.decode('utf-8', errors='replace')[:600]}", file=sys.stderr)
+                return 1
+            r_data = json.loads(r_body.decode("utf-8"))
+            if audit_dir:
+                (audit_dir / f"fal_result_{out.stem}.json").write_text(json.dumps(r_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            dl_url = _extract_video_url(r_data)
+            if not dl_url:
+                print(f"Error: fal completed without video URL: {r_data}", file=sys.stderr)
+                return 1
+            _download_file(dl_url, out)
+            print(f"Success! Video written to: {out} (request_id={req_id})")
+            return 0
+        if status in ("FAILED", "CANCELLED", "ERROR"):
+            print(f"Error: fal task {status}: {s_data}", file=sys.stderr)
+            return 1
+
+    print(f"Error: timed out waiting for fal job {req_id}", file=sys.stderr)
+    return 1
 
 
 def cmd_depth_cloud(args: argparse.Namespace) -> int:
@@ -780,68 +992,23 @@ def cmd_depth_cloud(args: argparse.Namespace) -> int:
 
     if not cfg.has_fal_key():
         print(
-            "Error: FAL_KEY is not configured. Set FAL_KEY in environment or ~/.config/video-motion-replicate/.env "
-            "to use cloud depth extraction, or switch to local depth_local.py / Jimeng / --direct-video.",
+            "Error: FAL_KEY is not configured. Run `setup --fal-key <key>`, or use local `depth_onnx.py` (CPU) / "
+            "`depth_local.py` (GPU/MPS) / Jimeng web / native no-depth provider (kling-fal or seedance).",
             file=sys.stderr,
         )
         return 1
 
-    if src.startswith(("http://", "https://")):
-        video_url = src
-    else:
-        video_url = _fal_upload_or_uri(Path(src), cfg.fal_key)
-
+    video_url = src if src.startswith(("http://", "https://")) else _fal_upload_or_uri(Path(src), cfg.fal_key)
     payload = {
         "video_url": video_url,
         "model": args.model,
         "colormap": args.colormap,
         "resolution": args.resolution,
     }
-    headers = {"Authorization": f"Key {cfg.fal_key}", "Content-Type": "application/json"}
-    code, _, body = _http_request("POST", endpoint, headers=headers, data=json.dumps(payload).encode("utf-8"))
-    if code >= 400:
-        print(f"Error submitting fal depth job (HTTP {code}): {body.decode('utf-8', errors='replace')[:1000]}", file=sys.stderr)
-        return 1
+    return _submit_and_poll_fal(endpoint, payload, cfg.fal_key, out, args.poll_interval, args.max_wait)
 
-    submit_data = json.loads(body.decode("utf-8"))
-    direct_url = _extract_video_url(submit_data)
-    if direct_url:
-        _download_file(direct_url, out)
-        print(f"Success! Cloud depth video written to: {out}")
-        return 0
 
-    req_id = submit_data.get("request_id")
-    status_url = submit_data.get("status_url") or f"{endpoint}/requests/{req_id}/status"
-    response_url = submit_data.get("response_url") or f"{endpoint}/requests/{req_id}"
-    deadline = time.monotonic() + float(args.max_wait)
-
-    while time.monotonic() < deadline:
-        time.sleep(float(args.poll_interval))
-        s_code, _, s_body = _http_request("GET", status_url, headers={"Authorization": f"Key {cfg.fal_key}"})
-        if s_code >= 400:
-            print(f"Error polling fal status (HTTP {s_code}): {s_body.decode('utf-8', errors='replace')[:600]}", file=sys.stderr)
-            return 1
-        s_data = json.loads(s_body.decode("utf-8"))
-        status = str(s_data.get("status", "")).upper()
-        if status == "COMPLETED":
-            r_code, _, r_body = _http_request("GET", response_url, headers={"Authorization": f"Key {cfg.fal_key}"})
-            if r_code >= 400:
-                print(f"Error fetching fal result (HTTP {r_code}): {r_body.decode('utf-8', errors='replace')[:600]}", file=sys.stderr)
-                return 1
-            r_data = json.loads(r_body.decode("utf-8"))
-            dl_url = _extract_video_url(r_data)
-            if not dl_url:
-                print(f"Error: fal completed without video URL: {r_data}", file=sys.stderr)
-                return 1
-            _download_file(dl_url, out)
-            print(f"Success! Cloud depth video written to: {out}")
-            return 0
-        if status in ("FAILED", "CANCELLED", "ERROR"):
-            print(f"Error: fal depth task {status}: {s_data}", file=sys.stderr)
-            return 1
-
-    print(f"Error: timed out waiting for fal depth job {req_id}", file=sys.stderr)
-    return 1
+# ---------------- Provider Adapters ----------------
 
 
 def _resolve_magi2_endpoints(cfg: Config) -> tuple[str, str, str]:
@@ -908,10 +1075,159 @@ def _prepare_magi2_media(cfg: Config, source: str, upload_url: str, *, dry_run: 
         return {"assetId": _upload_magi2_asset(cfg, p, upload_url)}
     if upload_url:
         return {"url": _upload_magi2_asset(cfg, p, upload_url)}
-    mime, _ = mimetypes.guess_type(str(p))
-    mime = mime or ("video/mp4" if p.suffix.lower() in (".mp4", ".mov", ".webm") else "image/png")
-    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-    return {"url": f"data:{mime};base64,{b64}"}
+    return {"url": _file_to_data_uri(p)}
+
+
+def _generate_seedance(cfg: Config, args: argparse.Namespace, motion_video: str, duration: int, aspect_ratio: str) -> int:
+    endpoint = f"{cfg.ark_base_url}/contents/generations/tasks"
+    poll_tpl = f"{cfg.ark_base_url}/contents/generations/tasks/{{id}}"
+    model_id = args.model or cfg.seedance_model
+
+    def _ref_url(src: str, dry: bool) -> str:
+        if src.startswith(("http://", "https://", "data:")):
+            return src
+        p = Path(src)
+        if not p.exists():
+            raise FileNotFoundError(f"Reference file not found: {p}")
+        if dry:
+            return f"<DATA_URI_OR_PUBLIC_URL:{p.name}>"
+        return _file_to_data_uri(p)
+
+    def _build(dry: bool) -> dict[str, Any]:
+        content: list[dict[str, Any]] = [
+            {"type": "text", "text": args.prompt},
+            {"type": "video_url", "video_url": {"url": _ref_url(motion_video, dry)}},
+            {"type": "image_url", "role": "reference_image", "image_url": {"url": _ref_url(args.character, dry)}},
+        ]
+        if args.scene:
+            content.append(
+                {"type": "image_url", "role": "reference_image", "image_url": {"url": _ref_url(args.scene, dry)}}
+            )
+        body: dict[str, Any] = {
+            "model": model_id,
+            "content": content,
+            "duration": duration,
+            "ratio": aspect_ratio,
+            "resolution": args.resolution,
+            "generate_audio": not args.no_audio,
+        }
+        if args.seed is not None:
+            body["seed"] = int(args.seed)
+        return body
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "provider": "seedance",
+                    "endpoint": endpoint,
+                    "payload": _build(dry=True),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if not cfg.has_ark_key():
+        print("Error: ARK_API_KEY is not configured. Run `setup --ark-key <key>`.", file=sys.stderr)
+        return 1
+
+    out = Path(args.output)
+    audit_dir = out.parent / "api_logs"
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    payload = _build(dry=False)
+    (audit_dir / f"seedance_request_{out.stem}.json").write_text(
+        json.dumps({"endpoint": endpoint, "payload": _build(dry=True)}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    code, _, body = _http_request(
+        "POST",
+        endpoint,
+        headers={"Authorization": f"Bearer {cfg.ark_api_key}", "Content-Type": "application/json"},
+        data=json.dumps(payload).encode("utf-8"),
+        timeout=120.0,
+    )
+    if code >= 400:
+        print(f"Error submitting Seedance task (HTTP {code}, url={endpoint}): {body.decode('utf-8', errors='replace')[:1000]}", file=sys.stderr)
+        return 1
+
+    submit_data = json.loads(body.decode("utf-8"))
+    (audit_dir / f"seedance_submit_{out.stem}.json").write_text(json.dumps(submit_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    task_id = _extract_first(submit_data, [("id",), ("task_id",), ("data", "id")])
+    if not task_id:
+        print(f"Error: Seedance response missing task id: {submit_data}", file=sys.stderr)
+        return 1
+
+    poll_url = poll_tpl.format(id=task_id)
+    deadline = time.monotonic() + float(args.max_wait)
+    while time.monotonic() < deadline:
+        time.sleep(float(args.poll_interval))
+        p_code, _, p_body = _http_request("GET", poll_url, headers={"Authorization": f"Bearer {cfg.ark_api_key}"})
+        if p_code >= 400:
+            print(f"Error polling Seedance task {task_id} (HTTP {p_code}): {p_body.decode('utf-8', errors='replace')[:800]}", file=sys.stderr)
+            return 1
+        p_data = json.loads(p_body.decode("utf-8"))
+        status = str(_extract_first(p_data, [("status",), ("state",), ("data", "status")]) or "").lower()
+        if status in ("succeeded", "completed", "success", "done"):
+            (audit_dir / f"seedance_result_{out.stem}.json").write_text(json.dumps(p_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            dl_url = _extract_video_url(p_data)
+            if not dl_url:
+                print(f"Error: Seedance task {task_id} succeeded without video URL: {p_data}", file=sys.stderr)
+                return 1
+            _download_file(dl_url, out)
+            print(f"Success! Seedance video written to: {out} (task_id={task_id})")
+            return 0
+        if status in ("failed", "canceled", "cancelled", "error"):
+            (audit_dir / f"seedance_result_{out.stem}.json").write_text(json.dumps(p_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"Error: Seedance task {task_id} ended with status={status}: {p_data}", file=sys.stderr)
+            return 1
+
+    print(f"Error: timed out polling Seedance task {task_id}", file=sys.stderr)
+    return 1
+
+
+def _generate_kling_fal(cfg: Config, args: argparse.Namespace, motion_video: str) -> int:
+    variant = args.kling_variant or cfg.kling_variant
+    endpoint = KLING_FAL_ENDPOINTS.get(variant, KLING_FAL_ENDPOINTS["v3-pro"])
+
+    if args.dry_run:
+        vid_disp = motion_video if motion_video.startswith(("http://", "https://")) else f"<FAL_UPLOAD:{Path(motion_video).name}>"
+        img_disp = args.character if args.character.startswith(("http://", "https://")) else f"<FAL_UPLOAD:{Path(args.character).name}>"
+        print(
+            json.dumps(
+                {
+                    "provider": "kling-fal",
+                    "endpoint": endpoint,
+                    "note": "Native motion-control transfer; does NOT require a separate depth video.",
+                    "payload": {
+                        "video_url": vid_disp,
+                        "image_url": img_disp,
+                        "prompt": args.prompt,
+                        "character_orientation": args.character_orientation,
+                    },
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if not cfg.has_fal_key():
+        print("Error: FAL_KEY is not configured. Run `setup --fal-key <key>`.", file=sys.stderr)
+        return 1
+
+    vid_url = motion_video if motion_video.startswith(("http://", "https://")) else _fal_upload_or_uri(Path(motion_video), cfg.fal_key)
+    img_url = args.character if args.character.startswith(("http://", "https://")) else _fal_upload_or_uri(Path(args.character), cfg.fal_key)
+    payload = {
+        "video_url": vid_url,
+        "image_url": img_url,
+        "prompt": args.prompt,
+        "character_orientation": args.character_orientation,
+    }
+    out = Path(args.output)
+    return _submit_and_poll_fal(endpoint, payload, cfg.fal_key, out, args.poll_interval, args.max_wait, audit_dir=out.parent / "api_logs")
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
@@ -923,19 +1239,30 @@ def cmd_generate(args: argparse.Namespace) -> int:
     if args.model:
         cfg.model = args.model
 
+    provider = (args.provider or cfg.default_provider or "magi2").lower()
     motion_video = args.depth_video or args.direct_video
     if not motion_video:
-        print("Error: specify either --depth-video (recommended) or --direct-video (fallback).", file=sys.stderr)
+        print("Error: specify either --depth-video or --direct-video.", file=sys.stderr)
         return 1
 
     vinfo = probe_media(Path(motion_video)) if not motion_video.startswith(("http://", "https://")) else None
     duration = int(args.duration) if args.duration else (max(4, min(30, int(round(vinfo["duration"])))) if vinfo else 5)
+    aspect_ratio = args.aspect_ratio or (vinfo["nearest_aspect_ratio"] if vinfo else "9:16")
+
+    if provider == "seedance":
+        return _generate_seedance(cfg, args, motion_video, duration, aspect_ratio)
+
+    if provider == "kling-fal":
+        return _generate_kling_fal(cfg, args, motion_video)
+
+    if provider != "magi2":
+        print(f"Error: unsupported --provider={provider!r}. Choose magi2 / seedance / kling-fal.", file=sys.stderr)
+        return 1
+
     if not (4 <= duration <= 30):
         print(f"Error: MAGI-2 duration must be 4..30 integer seconds, got {duration}", file=sys.stderr)
         return 1
-    aspect_ratio = args.aspect_ratio or (vinfo["nearest_aspect_ratio"] if vinfo else "9:16")
     est_cost = round(duration * cfg.price_per_sec, 2)
-
     upload_url, gen_url, poll_tpl = _resolve_magi2_endpoints(cfg)
 
     def _build_body(dry: bool) -> dict[str, Any]:
@@ -996,6 +1323,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
     if args.dry_run:
         preview = {
+            "provider": "magi2",
             "endpoint": gen_url,
             "api_mode": cfg.api_mode,
             "motion_source_type": "direct_rgb_fallback" if args.direct_video else "depth_video",
@@ -1007,8 +1335,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
     if not cfg.has_magi2_key():
         print(
-            "Error: MAGI2_API_KEY is not configured. Set MAGI2_API_KEY in environment, ./.env, "
-            f"or {DEFAULT_USER_ENV}.",
+            f"Error: MAGI2_API_KEY is not configured. Run `setup --magi2-key <key>` (saves to {DEFAULT_USER_ENV}).",
             file=sys.stderr,
         )
         return 1
@@ -1096,14 +1423,26 @@ def cmd_generate(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="magi2_tool.py",
-        description="Universal zero-dependency CLI for video motion replication (Python 3 stdlib + ffmpeg).",
+        description="Universal zero-dependency multi-provider CLI for video motion replication (Python 3 stdlib + ffmpeg).",
     )
     p.add_argument("--env-file", default=None, help="Optional .env path (default: env > ./.env > ~/.config/video-motion-replicate/.env)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Check machine capabilities & recommend depth route")
+    p_doc = sub.add_parser("doctor", help="Check OS/tools/configured providers & recommend depth route")
     p_doc.add_argument("-o", "--output", default=None, help="Write JSON report to file")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_set = sub.add_parser("setup", help="Save provider API keys & defaults into user config (.env)")
+    p_set.add_argument("--default-provider", choices=["magi2", "seedance", "kling-fal"], default=None)
+    p_set.add_argument("--magi2-key", default=None)
+    p_set.add_argument("--magi2-mode", choices=["sandai-native", "custom-ref", "aggregator"], default=None)
+    p_set.add_argument("--magi2-base-url", default=None)
+    p_set.add_argument("--magi2-model", default=None)
+    p_set.add_argument("--ark-key", default=None, help="Volcengine Ark API Key for Seedance")
+    p_set.add_argument("--seedance-model", default=None)
+    p_set.add_argument("--fal-key", default=None, help="fal.ai Key for Cloud Depth and/or Kling Motion Control")
+    p_set.add_argument("--hf-endpoint", default=None, help="Optional Hugging Face mirror (e.g. https://hf-mirror.com)")
+    p_set.set_defaults(func=cmd_setup)
 
     p_pr = sub.add_parser("probe", help="Inspect video & character orientation/segments/cost")
     p_pr.add_argument("--video", required=True)
@@ -1158,9 +1497,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_dc.add_argument("--dry-run", action="store_true")
     p_dc.set_defaults(func=cmd_depth_cloud)
 
-    p_gen = sub.add_parser("generate", help="Call MAGI-2 API to generate 1080p video")
-    p_gen.add_argument("--depth-video", default=None, help="Depth video path or URL (recommended)")
-    p_gen.add_argument("--direct-video", default=None, help="Fallback: pass raw RGB reference video directly (no depth)")
+    p_gen = sub.add_parser("generate", help="Call video generation API (magi2 / seedance / kling-fal)")
+    p_gen.add_argument("--provider", choices=["magi2", "seedance", "kling-fal"], default=None, help="Video model provider")
+    p_gen.add_argument("--depth-video", default=None, help="Depth video path or URL")
+    p_gen.add_argument("--direct-video", default=None, help="Raw RGB reference video (native for kling-fal/seedance; fallback for magi2)")
     p_gen.add_argument("--character", required=True, help="Character image path or URL")
     p_gen.add_argument("--scene", default=None, help="Optional scene image path or URL")
     p_gen.add_argument("--prompt", required=True)
@@ -1173,6 +1513,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--api-mode", choices=["sandai-native", "custom-ref", "aggregator"], default=None)
     p_gen.add_argument("--api-base-url", default=None)
     p_gen.add_argument("--model", default=None)
+    p_gen.add_argument("--kling-variant", choices=["v3-pro", "v2.6-std"], default=None)
+    p_gen.add_argument("--character-orientation", choices=["video", "image"], default="video", help="Kling Motion Control orientation (video=up to 30s, image=up to 10s)")
     p_gen.add_argument("--poll-interval", type=float, default=10.0)
     p_gen.add_argument("--max-wait", type=float, default=1800.0)
     p_gen.add_argument("--dry-run", action="store_true")

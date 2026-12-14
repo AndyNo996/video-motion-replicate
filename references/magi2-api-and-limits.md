@@ -1,68 +1,60 @@
-# MAGI-2 与云端深度 API 规范速查
+# 多视频模型 API 规范、开户入口与限流速查
 
-## 1. 跨设备配置发现顺序（零硬编码路径）
+## 1. 跨平台配置发现顺序与一键保存
 
-`scripts/magi2_tool.py` 按以下优先级自动加载配置（前者覆盖后者）：
-1. 当前进程环境变量（`MAGI2_API_KEY`、`FAL_KEY`、`MAGI2_API_BASE_URL` 等）
-2. 命令行显式传入 `--env-file <path>` 或环境变量 `MOTION_REPLICATE_ENV_FILE`
+`scripts/magi2_tool.py` 自动按以下优先级读取配置（前者覆盖后者）：
+1. 进程环境变量（`MAGI2_API_KEY`、`ARK_API_KEY`、`FAL_KEY` 等）
+2. 命令行 `--env-file <path>` 或环境变量 `MOTION_REPLICATE_ENV_FILE`
 3. 当前工作目录 `./.env`
-4. 用户全局配置文件 `~/.config/video-motion-replicate/.env`
+4. 用户全局配置文件：
+   - macOS / Linux：`~/.config/video-motion-replicate/.env`
+   - Windows：`%USERPROFILE%\.config\video-motion-replicate\.env`
 
-> 安全约束：切勿将真实 API Key 写入 Skill 目录或提交至 Git。
+**新手免手改文件**：用户把 Key 发在聊天框里后，Agent 直接调用 `setup` 自动落盘（文件权限自动设为 `600`）：
+```bash
+# Windows 用 python（或 py -3），macOS/Linux 用 python3
+python scripts/magi2_tool.py setup --default-provider magi2 --magi2-key "你的KEY"
+```
 
-## 2. MAGI-2 中国版官方原生接口（默认 `sandai-native`）
+---
 
-- **Base URL**：`https://api.sandai.cn`
-- **认证**：`Authorization: Bearer <MAGI2_API_KEY>`
-- **模型**：`magi-2`
-- **规格**：1080p（`21:9` / `16:9` / `4:3` / `1:1` / `3:4` / `9:16`），25 fps，单段 **4–30 整数秒**
-- **参考计费**：标准实时接口约 **0.5 元/秒**（5 秒试跑约 ¥2.50，30 秒约 ¥15.00）
+## 2. 支持的 4 类视频生成后端对比
 
-### 原生三步流程
-1. `POST /v1/assets`（`multipart/form-data`，字段 `file`）→ 返回 `{"id": "..."}`
-2. `POST /v2/generations`：
-   ```json
-   {
-     "model": "magi-2",
-     "parts": [
-       {"type": "text", "text": "提示词"},
-       {"type": "reference_video", "video": {"assetId": "<视频id>"}},
-       {"type": "reference_image", "image": {"assetId": "<角色图id>"}}
-     ],
-     "duration": 5,
-     "aspectRatio": "9:16",
-     "resolution": "1080p",
-     "generateAudio": false
-   }
-   ```
-3. `GET /v2/generations/{id}` 轮询状态：
-   - 进行中：`queued`、`processing`
-   - 完成：`succeeded`（下载 `output.videoUrl`，签名链接约 60 分钟有效）
-   - 终止：`failed`、`canceled`
+| `--provider` | 平台与模型 | 获取 Key 入口 | 是否需要深度视频 | 适用场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`magi2`** | **MAGI-2 中国版官方**（`https://api.sandai.cn`，模型 `magi-2`） | `https://www.sandai.cn` | **强烈推荐**（也支持 `--direct-video` 降级） | 1080p、4–30s、约 ¥0.5/秒，角色/配饰/多主体分身一致性极强；支持 `sandai-native` / `custom-ref` / `aggregator` 三种协议 |
+| **`seedance`** | **火山引擎方舟 · 豆包 Seedance 2.5 / 2.0**（`ark.cn-beijing.volces.com/api/v3`） | `https://console.volcengine.com/ark` | **可选**（支持直接传原视频或深度视频） | 国内企业级稳定性好，原生多模态视频/图像参考（环境变量 `ARK_API_KEY`、`SEEDANCE_MODEL`） |
+| **`kling-fal`** | **可灵 Kling v3 Pro / v2.6 Motion Control**（via `fal.ai`） | `https://fal.ai/dashboard/keys` | **不需要**（原生动作迁移） | 无本地显卡 Windows 电脑首选之一：一个 `FAL_KEY` 既能跑云端深度也能直跑可灵动作迁移；`character_orientation=video` 最长支持 30s |
+| **`web-manual`** | **零 API 网页端协作**（即梦 / 可灵 / MAGI 官网） | 浏览器直接登录 | 视网页平台而定（即梦动作模仿免深度图） | 零 API 门槛：Agent 看视频写词 + 裁片段 + 去角标水印，用户网页出片后交回 Agent 回填 BGM 并抽帧质检 |
 
-### 其他协议模式（`MAGI2_API_MODE` 或 `--api-mode`）
-- `custom-ref`：自定义/内部网关，请求体为 `ref: [{"type": "video", ...}, {"type": "image", ...}]`
-- `aggregator`：第三方聚合平台，使用 `reference_videos` / `reference_images`
+---
 
-## 3. 云端深度 API（`fal-ai/depth-anything-video`）
+## 3. 各平台核心请求结构
 
-- **队列端点**：`POST https://queue.fal.run/fal-ai/depth-anything-video`
-- **认证**：`Authorization: Key <FAL_KEY>`
-- **本地视频上传**：先调 `POST https://rest.alpha.fal.ai/storage/upload/initiate` 获取预签名 `upload_url` 与 `file_url` 并 `PUT` 上传（小文件自动支持 base64 data URI 回退）
-- **核心参数**：`model`（`VDA-Small` / `VDA-Base` / `VDA-Large`）、`colormap: "grayscale"`、`resolution: "auto"`
+### A. MAGI-2 中国版官方（`sandai-native`）
+1. `POST https://api.sandai.cn/v1/assets`（`multipart/form-data`，字段 `file`）→ 返回 `{"id": "..."}`
+2. `POST https://api.sandai.cn/v2/generations`：`model: "magi-2"`, `parts: [text, reference_video, reference_image...]`, `duration: 4..30`, `aspectRatio`, `resolution: "1080p"`, `generateAudio`
+3. `GET https://api.sandai.cn/v2/generations/{id}` 轮询直到 `succeeded`，下载 `output.videoUrl`
 
-## 4. 限流与重试规范
+### B. 火山引擎方舟 · Seedance（`--provider seedance`）
+1. `POST https://ark.cn-beijing.volces.com/api/v3/contents/generations/tasks`：`model: "doubao-seedance-2-5-260628"`, `content: [text, video_url, image_url(role=reference_image)]`, `duration`, `ratio`, `resolution`, `generate_audio`
+2. `GET .../contents/generations/tasks/{id}` 轮询直到 `succeeded`，下载 `content.video_url`
 
-- **跨进程最小请求间隔**：`fcntl.flock`（Unix/macOS）+ `time.monotonic()` 保证全局 ≥1.0s 间隔，避免多子 Agent 并发触发频控。
-- **轮询频率**：MAGI-2 单任务默认 10 秒/次（多并发设 `--poll-interval 20`）；fal.ai 深度队列默认 5 秒/次。
-- **429 / 5xx 退避**：最多 5 次，优先遵循 `Retry-After` 头，否则带随机抖动指数退避并输出进度到 stderr；耗尽后抛出 `RateLimitError`。
+### C. 可灵 Kling Motion Control via Fal（`--provider kling-fal`）
+1. `POST https://queue.fal.run/fal-ai/kling-video/v3/pro/motion-control`（或 `v2.6/standard/motion-control`）：`video_url`, `image_url`, `prompt`, `character_orientation: "video"|"image"`（本地文件自动通过 `rest.alpha.fal.ai/storage/upload/initiate` 上传）
+2. 轮询 `status_url` 至 `COMPLETED` 后读取 `response_url` 下载 `video.url`
 
-## 5. 常见报错速查
+### D. 云端深度视频 via Fal（`depth-cloud`）
+- `POST https://queue.fal.run/fal-ai/depth-anything-video`：`video_url`, `model: "VDA-Large"`, `colormap: "grayscale"`, `resolution: "auto"`
 
-| 现象 | 原因 | 处理方式 |
-| :--- | :--- | :--- |
-| `HTTP 401 / 403` | Key 无效、过期或账户余额不足 | 检查 `MAGI2_API_KEY` / `FAL_KEY` 与余额 |
-| `HTTP 400` | `duration` 超出 4–30 整数或视频编码不兼容 | 用 `trim` 转标准 H.264 `yuv420p` MP4 |
-| `RateLimitError` / `429` | 并发过高或轮询过快 | 降低并发并把 `--poll-interval` 调至 20s |
-| `status=failed` | 审核未通过或服务端瞬时异常 | 检查 `api_logs/result_*.json` 中 `error` 字段并向用户汇报 |
-| 成品比原视频长 0.1–0.3s | 25fps 整秒帧边界微差 | 用 `mux-audio`（内部 `-shortest` 自动对齐原音轨时长） |
+---
+
+## 4. 限流、重试与常见报错
+
+- **跨进程速率锁**：`fcntl.flock`（Unix/macOS，Windows 安全降级）+ `time.monotonic()` 保证全局 ≥1.0s 最小请求间隔。
+- **轮询间隔**：MAGI-2 / Seedance 默认 **10 秒**（多并发改 `--poll-interval 20`）；Fal 队列默认 **5 秒**。
+- **自动重试**：HTTP `429 / 502 / 503 / 504` 自动遵循 `Retry-After` 或抖动指数退避（最多 5 次）并在 stderr 打印日志；耗尽后抛出 `RateLimitError`。
+- **常见报错**：
+  - `401 / 403`：Key 无效、未开通对应模型权限或余额不足；
+  - `400`：时长超出平台限制（MAGI-2 必须 4–30 整数秒）或视频编码非标准 H.264 `yuv420p`；
+  - 成品时长微差 0.1–0.3s：`mux-audio` 内置 `-shortest` 自动对齐原 BGM 音轨时长。
