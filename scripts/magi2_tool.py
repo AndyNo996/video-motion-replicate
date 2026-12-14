@@ -548,8 +548,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     if not configured:
         hints.append(
-            "尚未配置任何视频生成 API Key。请询问用户想用哪家模型（MAGI-2 / 火山豆包 Seedance / 可灵 Kling via Fal / 零API网页协作），"
-            "用户发来 Key 后可执行 setup 子命令自动安全保存到本地配置。"
+            "尚未配置任何视频生成 API Key。请询问用户手头有哪家视频模型的 API Key（不限平台，告诉 Agent 即可现场接入；"
+            "已内置 MAGI-2 / 火山豆包 Seedance / 可灵 Kling / 自定义网关开箱模板，暂无 API 也可走网页端协作）。"
         )
 
     report = {

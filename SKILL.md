@@ -1,12 +1,12 @@
 ---
 name: video-motion-replicate
 description: >-
-  跨平台、多模型、小白友好的视频动作复刻 Agent Skill（支持 Windows / macOS / Linux，有无独显、有无 API 均可使用）。
-  给 Agent 一段参考视频和一张新角色图（可选场景图），自动完成环境体检、询问并路由视频生成模型（MAGI-2 中国版 / 火山引擎豆包 Seedance /
-  可灵 Kling Motion Control / 自定义网关 / 零 API 网页协作）、抽帧看视频自动写提示词、6 级自适应动作与深度捕捉（含普通 Windows
-  纯 CPU 轻量 ONNX 深度提取、云端深度 API、原生免深度图模型、即梦网页导出）、5 秒省费试跑与超 30 秒自动分段拼接、无损回填原视频 BGM
-  以及三轨同步抽帧质检。当用户说“复刻视频动作”“换角色重拍视频”“动作迁移”或发来参考视频与角色图时触发。
-  Universal cross-OS Agent Skill for video motion replication with multi-provider routing and adaptive depth extraction.
+  跨平台、不限视频模型的视频动作复刻 Agent Skill（支持 Windows / macOS / Linux，有无独显、有无 API 均可使用）。
+  不绑定单一厂商——只要用户提供任意视频生成模型的 API Key 并告诉 Agent，即可按统一流水线接入（已内置 MAGI-2 / 火山 Seedance /
+  可灵 Kling / 自定义网关开箱模板，无 API 亦可走网页协作）。全自动覆盖：环境体检、抽帧看视频自动写提示词、6 级自适应动作与深度捕捉（含普通
+  Windows 纯 CPU 轻量 ONNX 深度提取、云端深度 API、原生免深度图模型、即梦网页导出）、5 秒省费试跑与超 30 秒分段拼接、无损回填原视频
+  BGM 及三轨同步抽帧质检。当用户说“复刻视频动作”“换角色重拍视频”“动作迁移”或发来参考视频与角色图时触发。
+  Model-agnostic cross-OS Agent Skill for video motion replication—bring any video model API key and let the agent wire it up end-to-end.
 ---
 
 # Video Motion Replicate（全平台多模型视频动作复刻）
@@ -15,7 +15,7 @@ description: >-
 
 A **100% self-contained, cross-OS (Windows / macOS / Linux), cross-Agent skill** that works even on an **ordinary Windows laptop with no GPU and no API keys yet**:
 
-- **Beginner Onboarding & Multi-Provider Choice**: Automatically checks environment (`doctor`), guides missing `ffmpeg`/`Python` installation (`winget`/`brew`/`apt`), detects which video-model API keys are configured, and **explicitly asks the user which video generation platform they want to use** (`magi2` / `seedance` / `kling-fal` / custom gateway / `web-manual` zero-API handoff).
+- **Model-Agnostic Onboarding (Bring Any Video API Key)**: Automatically checks environment (`doctor`), guides missing `ffmpeg`/`Python` installation (`winget`/`brew`/`apt`), and **asks which video model/API the user wants to use**. Built-in zero-setup adapters cover `magi2`, `seedance`, `kling-fal`, and `custom-ref`/`aggregator`—and if the user brings an API key for **any other video generation platform** (e.g. Vidu, Hailuo/MiniMax, Runway, Veo, Wan, internal proxy), the Agent wires it up directly and still runs the exact same depth, prompt, BGM muxing, and 3-track QA pipeline (plus a `web-manual` zero-API fallback).
 - **Zero-Dead-End Depth / Motion Capture (Windows No-GPU Friendly)**: Supports 6 adaptive paths—including **native no-depth models** (Kling Motion Control / Seedance / Jimeng), **lightweight CPU-only ONNX depth** (`depth_onnx.py`, ~15 MB `onnxruntime`, no PyTorch/GPU needed), **cloud depth API** (`fal-ai/depth-anything-video`), **local GPU/MPS depth**, **web depth export**, or **direct-video fallback**.
 - **Zero Third-Party Dependencies for Core CLI**: [magi2_tool.py](./scripts/magi2_tool.py) runs on pure Python 3 stdlib + `ffmpeg`/`ffprobe` (use `python` or `py -3` on Windows, `python3` on macOS/Linux).
 - **Strict Cost-Saving Guard**: Defaults to a **5-second test clip** + frame QA before full length, balances >30s videos into 4–30s segments, and losslessly restores original BGM audio.
@@ -48,15 +48,15 @@ Let `<PY>` be `python` (or `py -3`) on Windows, and `python3` on macOS/Linux. Le
 ### 0. First-Run Onboarding & Model Selection (MANDATORY)
 1. Always run `<TOOL> doctor` first to check OS, `ffmpeg`/`ffprobe`, `uv`, GPU, and configured provider keys.
 2. **If `ffmpeg` or Python is missing**: Give the user the exact 1-line install command from `doctor`'s `install_and_setup_hints` (Windows: `winget install Gyan.FFmpeg`; macOS: `brew install ffmpeg`; Linux: `sudo apt install -y ffmpeg`) and pause until ready.
-3. **Ask the user which video generation model to use** whenever the user hasn't explicitly named one in their prompt (especially when 0 keys or multiple keys are configured). Present these clear choices with whether a depth video is needed:
-   - **MAGI-2 中国版官方（`magi2`，`https://www.sandai.cn`）**：1080p、4–30s、约 ¥0.5/秒，推荐配合黑白深度视频（也支持 `--direct-video` 降级）；角色/配饰/多主体一致性极强。
-   - **火山引擎 · 豆包 Seedance 2.5 / 2.0（`seedance`，`https://console.volcengine.com/ark`）**：国内企业级稳定，多模态参考，**可选直接传原视频或深度视频**。
-   - **可灵 Kling Motion Control（`kling-fal`，via `https://fal.ai`）**：**原生免深度图**（直接传原视频 + 角色图做动作迁移，最高 30s），非常适合不想折腾本地深度的普通 Windows 电脑。
-   - **自定义网关 / 聚合平台（`magi2` + `--api-mode custom-ref|aggregator`）**：适配内部或第三方中转端点。
-   - **零 API 网页端协作模式（`web-manual`，完全免费上手）**：如果用户**目前没有任何 API Key**，不要卡死——告诉用户也可以先零门槛用网页协作：Agent 负责看视频写好精准提示词、裁 5 秒片段、清角标水印（以及可选生成深度图），用户直接拖进**即梦网页版 / 可灵网页版 / MAGI 官网**生成，出片后发回给 Agent 完成原 BGM 回填与三轨抽帧质检！
-4. If the user chooses an API provider whose key is not yet configured:
-   - Tell them the signup URL (from `doctor`), rough cost (e.g. MAGI-2 5s test ≈ ¥2.50), and say they can simply paste the key in chat.
-   - Once pasted, save it via `<TOOL> setup --magi2-key ...` / `--ark-key ...` / `--fal-key ...` (never store keys inside the Skill directory).
+3. **Ask the user which video generation model / API they want to use** whenever not yet specified in their prompt:
+   - **Bring Any Model / API Key**: Tell the user they are **not limited to a fixed model list**—whichever video generation model they have an API key for (or want to use), they just tell the Agent the platform name + API key (plus endpoint/doc link if custom), and the Agent will save the key safely and wire it up automatically.
+   - **Built-in Ready-to-Run Adapters** (zero extra integration work):
+     - **`magi2`（MAGI-2 中国版官方 `https://www.sandai.cn` 或自定义 `ref`/聚合网关）**：1080p、4–30s、约 ¥0.5/秒，推荐配合黑白深度视频（也支持 `--direct-video` 降级）。
+     - **`seedance`（火山引擎豆包 Seedance `https://console.volcengine.com/ark`）**：多模态参考，支持原视频或深度视频。
+     - **`kling-fal`（可灵 Motion Control via `https://fal.ai`）**：原生免深度图，直接传原视频 + 角色图迁移运动。
+   - **Any Other Video Model API** (e.g. Vidu, MiniMax/海螺, Runway, Veo, Wan, private relay): Do **not** reject it or force the user to switch! Save the user's key into `~/.config/video-motion-replicate/.env`, inspect that provider's API spec (or use `--api-mode custom-ref|aggregator` if compatible), judge whether that model benefits from a depth video or takes raw RGB video natively, invoke it with the same 5-second cost-saving guard, and feed its output straight into Step 4 (`mux-audio`) & Step 5 (`frames` QA).
+   - **Zero-API Web Handoff (`web-manual`)**: If the user has **no API key at all**, offer seamless web collaboration: the Agent watches the video to craft the prompt, trims a 5s clip, cleans corner watermarks (and optionally extracts depth), the user pastes them into any web video generator (即梦 / 可灵 / MAGI 官网等), and sends the generated clip back to the Agent for BGM muxing & 3-track QA.
+4. Once the user shares an API key for a built-in provider, save it immediately via `<TOOL> setup --magi2-key ...` / `--ark-key ...` / `--fal-key ...` (or store custom provider env vars in `~/.config/video-motion-replicate/.env`; never write keys inside the Skill directory).
 
 ### 1. Gather & Pre-check Inputs
 - Required inputs: **source reference video** + **character reference image** (optional: **scene reference image**; if omitted, preserve source video's background style).
