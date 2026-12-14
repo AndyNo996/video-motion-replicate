@@ -1,16 +1,12 @@
 ---
 name: video-motion-replicate
 description: >-
-  Universal, beginner-friendly, cross-OS (Windows / macOS / Linux) workflow for
-  replicating motion, choreography, and camera movement from a reference video
-  onto a new character and optional new scene. Automatically detects local tools
-  and configured API keys, asks the user which video generation model to use
-  (MAGI-2 China, Volcengine Seedance 2.5/2.0, Kling Motion Control via fal.ai,
-  custom gateway, or zero-API web handoff), and handles devices without a GPU or
-  local depth capability via 6 adaptive routes (including lightweight CPU ONNX,
-  cloud depth API, native no-depth models, or Jimeng web). Use when the user asks
-  to "复刻视频动作", "换角色重拍视频", "动作迁移", or provides a reference video
-  plus character image to recreate the motion.
+  跨平台、多模型、小白友好的视频动作复刻 Agent Skill（支持 Windows / macOS / Linux，有无独显、有无 API 均可使用）。
+  给 Agent 一段参考视频和一张新角色图（可选场景图），自动完成环境体检、询问并路由视频生成模型（MAGI-2 中国版 / 火山引擎豆包 Seedance /
+  可灵 Kling Motion Control / 自定义网关 / 零 API 网页协作）、抽帧看视频自动写提示词、6 级自适应动作与深度捕捉（含普通 Windows
+  纯 CPU 轻量 ONNX 深度提取、云端深度 API、原生免深度图模型、即梦网页导出）、5 秒省费试跑与超 30 秒自动分段拼接、无损回填原视频 BGM
+  以及三轨同步抽帧质检。当用户说“复刻视频动作”“换角色重拍视频”“动作迁移”或发来参考视频与角色图时触发。
+  Universal cross-OS Agent Skill for video motion replication with multi-provider routing and adaptive depth extraction.
 ---
 
 # Video Motion Replicate（全平台多模型视频动作复刻）

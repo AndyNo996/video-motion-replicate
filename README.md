@@ -1,11 +1,19 @@
-# Video Motion Replicate (`video-motion-replicate`)
+# Video Motion Replicate — 视频动作复刻通用 Agent Skill
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](#环境要求)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](#cli-常用命令速查)
 [![OS](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#普通-windows-电脑--零-api-新手-3-分钟上手)
 [![Agent Skill](https://img.shields.io/badge/Agent-Universal%20Skill-orange.svg)](#快速安装)
 
-> **全平台、多模型、小白开箱友好的视频动作复刻 Agent Skill**——哪怕你只有一台**普通无独显 Windows 笔记本、且还没申请任何 API Key**，安装后直接跟 Agent 说话即可一步步引导完成：**选视频生成模型 → 自动配好环境与 Key → 看视频写提示词 → 6 级自适应动作/深度捕捉 → 5 秒省费试跑（超 30 秒自动分段拼接）→ 回填原视频 BGM → 三轨同步抽帧质检**。
+> **一句话介绍**：把任意一段参考视频里的**人物/宠物动作、运镜和卡点节奏**，一键复刻到你的**新角色 / 新场景**上，输出 1080p 成品视频并保留原视频 BGM。
+>
+> **为什么适合所有人**：跨 **Windows / macOS / Linux**，兼容主流 AI Agent（Antigravity / Claude Code / Codex / Gemini CLI / OpenCode）；**哪怕你是普通无独显 Windows 笔记本、且还没买任何 API Key**，安装后直接跟 Agent 说话就能一步步带你选模型、跑通动作复刻。
+
+### 5 秒看懂 4 个核心问题
+- **支持哪些视频生成模型？** Agent 会自动识别已配密钥并主动询问你选哪家：**MAGI-2 中国版** / **火山引擎豆包 Seedance** / **可灵 Kling Motion Control** / **自定义聚合网关** / **零 API 网页端协作**。
+- **普通 Windows 电脑没有显卡、不能生成深度视频怎么办？** 内置 6 级自适应路由：可用仅 27MB 的纯 CPU 轻量 ONNX 模型免费本地出深度图，也可直选免深度图模型（可灵 / Seedance / 即梦网页），或走 `fal.ai` 云端深度 API。
+- **会不会一上来就花很多钱？** 默认执行**严格省费模式**：先裁 **5 秒短片段试跑**（MAGI-2 约 ¥2.50）并输出三轨同步抽帧质检图，确认满意后再跑全片；超过 30 秒自动均匀分段拼接。
+- **提示词不会写怎么办？** Agent 会自动抽帧看完原视频与角色图，按精确切镜节奏与角色配饰特征自动帮你写提示词。
 
 ---
 
